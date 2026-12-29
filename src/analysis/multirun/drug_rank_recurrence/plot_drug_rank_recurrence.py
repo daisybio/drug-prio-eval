@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Plot rank metrics against target count and export named top-k tables."""
+"""Plot top-k recurrence by prioritization method and export the pooled top-k table."""
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from textwrap import fill
 
 import matplotlib.pyplot as plt
 import pandas as pd
-from adjustText import adjust_text
 from matplotlib.colors import LogNorm
-from matplotlib.ticker import FixedFormatter, FixedLocator
 
-from drug_ranking_io import REPO_ROOT, RECURRENCE_DIR
+from drug_ranking_io import RECURRENCE_DIR, REPO_ROOT, VALID_RANKERS
 
 
 SCOPES = [
@@ -20,6 +19,12 @@ SCOPES = [
     ("direct", "all_drugs"),
     ("indirect", "approved_only"),
     ("indirect", "all_drugs"),
+]
+METHODS = [
+    ("degree", "Degree"),
+    ("harmonic_centrality", "Harmonic"),
+    ("trustrank", "TrustRank"),
+    ("network_proximity", "Proximity"),
 ]
 DENOMINATOR = 17_532
 
@@ -35,7 +40,7 @@ def parse_args() -> argparse.Namespace:
         "--by-method",
         type=Path,
         default=RECURRENCE_DIR / "recurrence_by_method.tsv",
-        help="Method-level result, checked to ensure it remains available for inspection.",
+        help="Recurrence counts by module and prioritization method.",
     )
     parser.add_argument(
         "--output-dir",
@@ -47,9 +52,9 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def validate_recurrence_inputs(pooled: pd.DataFrame, by_method_path: Path) -> None:
-    if not by_method_path.exists():
-        raise FileNotFoundError(f"Method-level output is missing: {by_method_path}")
+def validate_recurrence_inputs(pooled: pd.DataFrame, by_method: pd.DataFrame, top_k: int) -> None:
+    if not by_method["top_k"].eq(top_k).all() or not pooled["top_k"].eq(top_k).all():
+        raise ValueError(f"Both recurrence tables must contain top-{top_k} counts")
     needed = {
         "target_scope", "approval_scope", "drug_id", "drug_name", "rankings_present",
         "rankings_available", "inclusion_rate", "top_k_count", "top_k_rate_all_rankings",
@@ -101,105 +106,75 @@ def write_named_top_k_table(
     pd.concat(selected, ignore_index=True).to_csv(output, sep="\t", index=False)
 
 
-def plot_recurrence_metrics(pooled: pd.DataFrame, pdf_path: Path, png_path: Path) -> None:
-    metrics = [
-        (
-            "top_k_rate_all_rankings",
-            "Top-10 recurrence (%)",
-            100,
-            (0, 50),
-            [0, 10, 20, 30, 40, 50],
-        ),
-        (
-            "mean_rank_when_present",
-            "Mean rank when present",
-            1,
-            (10, 10_000),
-            [10, 100, 1_000, 10_000],
-        ),
-        (
-            "median_of_method_medians_including_missing",
-            "Median of method medians\n(missing ranks last)",
-            1,
-            (10, 10_000),
-            [10, 100, 1_000, 10_000],
-        ),
-    ]
-    target_ticks = [0.5, 1, 10, 100, 1_000, 10_000]
-    target_tick_labels = ["0", "1", "10", "100", "1,000", "10,000"]
-    disease_values = pooled["true_disease_count"].fillna(0).astype(int) + 1
+def recurrence_by_ranker(by_method: pd.DataFrame) -> pd.DataFrame:
+    # Module strategies cover different numbers of rankings, so pool counts before dividing.
+    drugs = by_method.groupby(
+        ["prioritization_algorithm", "target_scope", "approval_scope", "drug_id"], as_index=False
+    ).agg(
+        top_k_count=("top_k_count", "sum"),
+        rankings_available=("rankings_available", "sum"),
+        drug_name=("drug_name", "first"),
+        global_target_count=("global_target_count", "first"),
+        true_disease_count=("true_disease_count", "first"),
+    )
+    drugs["recurrence_pct"] = 100 * drugs["top_k_count"] / drugs["rankings_available"]
+    return drugs
+
+
+def plot_recurrence_metrics(drugs: pd.DataFrame, pdf_path: Path, png_path: Path, top_k: int) -> None:
+    panels = drugs.groupby(["prioritization_algorithm", "target_scope", "approval_scope"])
+    target_ticks = [0.5, 1, 10, 100, 1_000]
+    target_tick_labels = ["0", "1", "10", "100", "1,000"]
+    disease_values = drugs["true_disease_count"].fillna(0).astype(int) + 1
     color_norm = LogNorm(vmin=1, vmax=max(2, int(disease_values.max())))
     disease_ticks = [tick for tick in [1, 2, 11, 101] if tick <= disease_values.max()]
     disease_labels = [str(tick - 1) for tick in disease_ticks]
-    fig, axes = plt.subplots(3, 4, figsize=(16, 10), constrained_layout=True, squeeze=False)
-    scatter = None
-    labels_by_axis = []
-    for row, (column, label, scale, y_limits, y_ticks) in enumerate(metrics):
+    fig, axes = plt.subplots(len(METHODS), len(SCOPES), figsize=(16, 10), layout="constrained")
+    fig.supxlabel("Global target count", fontsize=13)
+    fig.supylabel(f"Top-{top_k} recurrence (%)", fontsize=13)
+    y_max = 80 if drugs["recurrence_pct"].max() <= 80 else 100
+    for row, (method, label) in enumerate(METHODS):
+        axes[row, 0].text(
+            -0.16, 0.5, label, transform=axes[row, 0].transAxes,
+            rotation=90, ha="center", va="center", fontsize=12, weight="bold",
+        )
         for col, (scope, approval) in enumerate(SCOPES):
             ax = axes[row, col]
-            group = pooled.loc[
-                (pooled["target_scope"] == scope) & (pooled["approval_scope"] == approval)
-            ].dropna(subset=[column])
-            target_count = group["global_target_count"].astype(float)
-            x = target_count.where(target_count > 0, 0.5)
-            y = group[column].astype(float) * scale
+            if row == 0:
+                ax.set_title(f"{scope.title()} · {approval.replace('_', ' ').title()}", weight="bold", pad=10)
+            if method not in VALID_RANKERS[scope]:
+                ax.set_axis_off()
+                continue
+            group = panels.get_group((method, scope, approval))
+            # Place zero targets at the tick just left of 1 on the log axis.
+            x = group["global_target_count"].astype(float).clip(lower=0.5)
             colors = group["true_disease_count"].fillna(0).astype(int) + 1
             scatter = ax.scatter(
-                x, y, c=colors, cmap="viridis", norm=color_norm,
+                x, group["recurrence_pct"], c=colors, cmap="viridis", norm=color_norm,
                 s=11, alpha=0.55, linewidths=0, rasterized=True,
             )
             ax.set_xscale("log")
-            ax.set_yscale("log" if row else "linear")
-            ax.set_xlim(0.4, 10_000)
-            ax.set_ylim(*y_limits)
-            ax.xaxis.set_major_locator(FixedLocator(target_ticks))
-            ax.xaxis.set_major_formatter(FixedFormatter(target_tick_labels))
-            ax.yaxis.set_major_locator(FixedLocator(y_ticks))
-            if row:
-                ax.yaxis.set_major_formatter(FixedFormatter([f"{tick:,}" for tick in y_ticks]))
-            else:
-                ax.yaxis.set_major_formatter(FixedFormatter([str(tick) for tick in y_ticks]))
-            ax.set_title(f"{scope.title()} · {approval.replace('_', ' ').title()}")
-            ax.set_xlabel("Global target count")
-            if col == 0:
-                ax.set_ylabel(label)
+            ax.set_xlim(0.4, 1_000)
+            ax.set_ylim(-1.5, y_max)
+            ax.set_xticks(target_ticks, target_tick_labels)
+            ax.set_yticks(range(0, y_max + 1, 20))
+            ax.set_axisbelow(True)
             ax.grid(True, which="major", color="#dddddd", linewidth=0.6)
-            ax.text(
-                0.98,
-                0.03,
-                f"n = {len(group):,}",
-                transform=ax.transAxes,
-                ha="right",
-                va="bottom",
-                fontsize=8,
-                color="#444444",
-            )
-            ascending = row > 0
-            top_drugs = group.sort_values(column, ascending=ascending, na_position="last").head(5)
-            labels = []
-            for drug in top_drugs.itertuples(index=False):
-                drug_x = drug.global_target_count if drug.global_target_count > 0 else 0.5
-                drug_y = getattr(drug, column) * scale
+            ax.text(0.03, 0.10, f"n = {len(group):,}", transform=ax.transAxes, fontsize=9, color="#444444")
+            # Keep labels in recurrence order, clear of the dense cluster at the bottom.
+            top_drugs = group.nlargest(5, "recurrence_pct")
+            for i, drug in enumerate(top_drugs.itertuples()):
                 drug_name = drug.drug_name if pd.notna(drug.drug_name) and drug.drug_name else drug.drug_id
-                labels.append(ax.text(drug_x, drug_y, drug_name, fontsize=6, color="#222222"))
-            if labels:
-                labels_by_axis.append((ax, labels))
-    if scatter is not None:
-        colorbar = fig.colorbar(scatter, ax=axes, shrink=0.82, pad=0.02, ticks=disease_ticks)
-        colorbar.ax.set_yticklabels(disease_labels)
-        colorbar.set_label("Distinct evaluated diseases with a true-drug annotation (log scale)")
-    fig.suptitle("Drug ranking metrics by target count and disease annotations", fontsize=15)
-    for ax, labels in labels_by_axis:
-        adjust_text(
-            labels,
-            ax=ax,
-            force_text=(0.5, 0.8),
-            force_points=(0.3, 0.5),
-            expand=(1.4, 1.6),
-            arrowprops={"arrowstyle": "-", "color": "#555555", "lw": 0.45},
-            iter_lim=300,
-        )
-    fig.savefig(pdf_path, bbox_inches="tight")
+                ax.annotate(
+                    fill(drug_name, width=21), xy=(x.at[drug.Index], drug.recurrence_pct),
+                    xytext=(0.44, 0.91 - 0.15 * i), textcoords="axes fraction",
+                    ha="right", va="center", fontsize=8.5, color="#222222",
+                    arrowprops={"arrowstyle": "-", "relpos": (1, 0.5), "color": "#888888", "lw": 0.6},
+                )
+    colorbar = fig.colorbar(scatter, ax=axes, shrink=0.82, pad=0.02, ticks=disease_ticks)
+    colorbar.ax.set_yticklabels(disease_labels)
+    colorbar.set_label("Distinct evaluated diseases with a true-drug annotation (log scale)")
+    fig.savefig(pdf_path, dpi=220, bbox_inches="tight")
     fig.savefig(png_path, dpi=220, bbox_inches="tight")
     plt.close(fig)
 
@@ -209,7 +184,8 @@ def main() -> None:
     if args.top_k < 1 or args.table_size < 1:
         raise ValueError("--top-k and --table-size must be positive")
     pooled = pd.read_csv(args.pooled, sep="\t")
-    validate_recurrence_inputs(pooled, args.by_method)
+    by_method = pd.read_csv(args.by_method, sep="\t")
+    validate_recurrence_inputs(pooled, by_method, args.top_k)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     table_path = args.pooled.with_name("recurrence_top10_named.tsv")
     if args.top_k != 10:
@@ -217,7 +193,7 @@ def main() -> None:
     write_named_top_k_table(pooled, table_path, args.top_k, args.table_size)
     pdf_path = args.output_dir / "drug_rank_metrics_vs_target_count_by_scope.pdf"
     png_path = args.output_dir / "drug_rank_metrics_vs_target_count_by_scope.png"
-    plot_recurrence_metrics(pooled, pdf_path, png_path)
+    plot_recurrence_metrics(recurrence_by_ranker(by_method), pdf_path, png_path, args.top_k)
     print(f"Wrote {pdf_path}, {png_path}, and {table_path}")
 
 

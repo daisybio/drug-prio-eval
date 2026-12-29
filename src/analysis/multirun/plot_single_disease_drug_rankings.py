@@ -21,13 +21,12 @@ from prioritization_plot_constants import (
     MODULE_LABELS,
     PRIORITIZATION_LABELS,
     PRIORITIZATION_ORDER,
+    SEEDS_FIRST_MODULE_ORDER,
     TARGET_SCOPE_LABELS,
 )
 
 
 LOGGER = logging.getLogger(__name__)
-
-PLOT_MODULE_ORDER = ["no_tool", "diamond", "domino", "robust", "robust_bias_aware", "rwr"]
 
 RANKING_SUBDIRS = {
     "offline_gt": Path("drug_prioritization/offline/graphtool"),
@@ -162,6 +161,8 @@ def is_applicable_row(row: pd.Series) -> bool:
     Returns:
         True if the row should be considered for plotting.
     """
+    if row["module_algorithm"] == "robust_bias_aware":
+        return False
     target_scope = str(row["drug_target_scope"])
     prioritization = str(row["prioritization_algorithm"])
     if target_scope == "direct_targets_only" and prioritization == "network_proximity":
@@ -262,7 +263,7 @@ def method_sort_key(row: pd.Series) -> tuple[int, int, str, str]:
     """
     module = str(row["module_algorithm"])
     prioritization = str(row["prioritization_algorithm"])
-    module_index = PLOT_MODULE_ORDER.index(module) if module in PLOT_MODULE_ORDER else len(PLOT_MODULE_ORDER)
+    module_index = SEEDS_FIRST_MODULE_ORDER.index(module) if module in SEEDS_FIRST_MODULE_ORDER else len(SEEDS_FIRST_MODULE_ORDER)
     prioritization_index = (
         PRIORITIZATION_ORDER.index(prioritization)
         if prioritization in PRIORITIZATION_ORDER
@@ -456,8 +457,7 @@ def plot_single_page(
                 group_labels = MODULE_LABELS
             else:
                 row_labels = [
-                    "ROBUST-BA" if row["module_algorithm"] == "robust_bias_aware"
-                    else label_for(str(row["module_algorithm"]), MODULE_LABELS)
+                    label_for(str(row["module_algorithm"]), MODULE_LABELS)
                     for row in plot_rows
                 ]
                 group_values = [str(row["prioritization_algorithm"]) for row in plot_rows]
@@ -467,8 +467,6 @@ def plot_single_page(
             for group in dict.fromkeys(group_values):
                 positions = [index for index, value in enumerate(group_values) if value == group]
                 group_label = label_for(group, group_labels)
-                if facet_order == "amim-pa" and group == "robust_bias_aware":
-                    group_label = "ROBUST-BA"
                 ax.text(
                     -0.23, float(np.mean(positions)), group_label,
                     ha="right", va="center", transform=ax.get_yaxis_transform(),
@@ -568,7 +566,7 @@ def main() -> None:
     if len(sys.argv) == 1:
         sys.argv = [
             "plot_single_disease_drug_rankings.py",
-            "--evaluation-tsv", "../../../results/multirun_prioritization/multirun_prioritization.tsv",
+            "--evaluation-tsv", "../../../results/multirun_prioritization/multirun_prioritization_evaluable.tsv.gz",
             "--disease-ids", "mondo.0000190", "mondo.0005306", "mondo.0005972",
             "--output-dir", "../../../plots/multirun_prioritization/single_disease_rankings",
             "--drug-approval-scope", DRUG_APPROVAL_SCOPE,

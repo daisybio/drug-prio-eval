@@ -5,7 +5,8 @@ from __future__ import annotations
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 
-MODULE_ORDER = ["diamond", "domino", "no_tool", "robust", "robust_bias_aware", "rwr"]
+MODULE_ORDER = ["diamond", "domino", "no_tool", "robust", "rwr"]
+SEEDS_FIRST_MODULE_ORDER = ["no_tool"] + [module for module in MODULE_ORDER if module != "no_tool"]
 PRIORITIZATION_ORDER = ["degree", "harmonic_centrality", "trustrank", "network_proximity"]
 TARGET_SCOPE_ORDER = ["direct_targets_only", "direct_and_indirect_targets"]
 APPROVAL_SCOPE_ORDER = ["approved_only", "all_drugs"]
@@ -15,7 +16,6 @@ MODULE_LABELS = {
     "domino": "DOMINO",
     "no_tool": "Seeds",
     "robust": "ROBUST",
-    "robust_bias_aware": "ROBUST bias-aware",
     "rwr": "RWR",
 }
 

@@ -16,7 +16,7 @@ import seaborn as sns
 from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
 from PyComplexHeatmap import ClusterMapPlotter, HeatmapAnnotation, anno_barplot, anno_simple
-from scipy.stats import spearmanr
+from scipy.stats import spearmanr, wilcoxon
 from statsmodels.stats.multitest import multipletests
 
 from prioritization_plot_constants import (
@@ -26,6 +26,7 @@ from prioritization_plot_constants import (
     MODULE_ORDER,
     PRIORITIZATION_LABELS,
     PRIORITIZATION_ORDER,
+    SEEDS_FIRST_MODULE_ORDER,
     TARGET_SCOPE_LABELS,
     TARGET_SCOPE_ORDER,
     install_savefig_metadata,
@@ -122,9 +123,11 @@ MODULE_PALETTE = {
     "DOMINO": "#f28e2b",
     "Seeds": "#59a14f",
     "ROBUST": "#e15759",
-    "ROBUST bias-aware": "#b07aa1",
     "RWR": "#9c755f",
 }
+SCOPE_COLORS = {"approved_only": "#222222", "all_drugs": "#CC79A7"}
+TARGET_MARKERS = {"direct_targets_only": "o", "direct_and_indirect_targets": "^"}
+TARGET_LINESTYLES = {"direct_targets_only": "-", "direct_and_indirect_targets": "--"}
 TARGET_SCOPE_PRIORITIZATION_ORDER = {
     "direct_targets_only": ["degree", "harmonic_centrality", "trustrank"],
     "direct_and_indirect_targets": ["harmonic_centrality", "trustrank", "network_proximity"],
@@ -736,7 +739,7 @@ def plot_grouped_heatmap(
     cbar = fig.colorbar(im, ax=ax, pad=0.04, fraction=0.025)
     cbar.set_label(colorbar_label)
     fig.subplots_adjust(**layout)
-    fig.savefig(output_pdf)
+    fig.savefig(output_pdf, bbox_inches="tight")
     plt.close(fig)
     LOGGER.info("Saved heatmap to %s", output_pdf)
 
@@ -1481,7 +1484,7 @@ def set_module_count_tick_labels(
                 {PRIORITIZATION_LABELS.get(k, k): int(v) for k, v in counts.items()},
             )
             n_text = f"n={int(counts.min())}-{int(counts.max())} per PA"
-        module_label = MODULE_LABELS[module_algorithm].replace(" bias-aware", "\nbias-aware")
+        module_label = MODULE_LABELS[module_algorithm]
         tick_labels.append(f"{module_label}\n({n_text})")
 
     ax.set_xticks(range(len(MODULE_ORDER)))
@@ -1675,8 +1678,7 @@ def scope_specific_significance_values(significance_pct: pd.DataFrame) -> pd.Dat
         Long-form table with module, prioritization, scope, and percent significant columns.
     """
     rows = []
-    module_order = ["no_tool", "diamond", "domino", "robust", "robust_bias_aware", "rwr"]
-    for module_algorithm in module_order:
+    for module_algorithm in SEEDS_FIRST_MODULE_ORDER:
         for prioritization_algorithm in PRIORITIZATION_ORDER:
             for drug_approval_scope in APPROVAL_SCOPE_ORDER:
                 for drug_target_scope in TARGET_SCOPE_ORDER:
@@ -1695,40 +1697,49 @@ def scope_specific_significance_values(significance_pct: pd.DataFrame) -> pd.Dat
     return pd.DataFrame(rows)
 
 
+def pair_with_seeds(plot_df: pd.DataFrame) -> pd.DataFrame:
+    """Match each module to Seeds for the same ranking method and both scopes."""
+    keys = ["prioritization_algorithm", "drug_approval_scope", "drug_target_scope"]
+    is_seed = plot_df["module_algorithm"] == "no_tool"
+    seeds = plot_df.loc[is_seed, keys + ["significant_pct"]].rename(columns={"significant_pct": "seeds_pct"})
+    return plot_df.loc[~is_seed].merge(seeds, on=keys, validate="many_to_one")
+
+
 def plot_scope_specific_significance_patterns(
     significance_pct: pd.DataFrame,
     output_pdf: Path,
     seeds_only: bool = False,
     prioritization_first: bool = False,
+    show_group_labels: bool = True,
+    lollipop: bool = False,
 ) -> None:
     """Plot all-diseases significance percentages as connected scope-specific patterns.
 
     Args:
         significance_pct: All-diseases percentage table shared with the all-diseases heatmap.
         output_pdf: Destination PDF path.
+        seeds_only: Limit the plot to methods applied directly to seeds.
+        prioritization_first: Group rows by prioritization algorithm instead of module.
+        show_group_labels: Show the bold labels to the left of the row labels.
+        lollipop: Overlay comparisons to matching Seeds values and omit the separate Seeds group.
 
     Writes:
         Scope-specific significance PDF at `output_pdf`.
     """
+    if seeds_only and lollipop:
+        raise ValueError("Lollipops require both Seeds and module results")
     plot_df = scope_specific_significance_values(significance_pct)
-    module_labels = {
-        "no_tool": "Seeds",
-        "diamond": "DIAMOnD",
-        "domino": "DOMINO",
-        "robust": "ROBUST",
-        "robust_bias_aware": "ROBUST BA",
-        "rwr": "RWR",
-    }
     if seeds_only:
         plot_df = plot_df.loc[plot_df["module_algorithm"] == "no_tool"].copy()
-    module_order = ["no_tool", "diamond", "domino", "robust", "robust_bias_aware", "rwr"]
+    elif lollipop:
+        plot_df = pair_with_seeds(plot_df)
     prioritization_order = PRIORITIZATION_ORDER
     method_rows = (
         plot_df[["module_algorithm", "prioritization_algorithm"]]
         .drop_duplicates()
     )
     method_rows["module_order"] = method_rows["module_algorithm"].map(
-        {value: index for index, value in enumerate(module_order)}
+        {value: index for index, value in enumerate(SEEDS_FIRST_MODULE_ORDER)}
     )
     method_rows["prioritization_order"] = method_rows["prioritization_algorithm"].map(
         {value: index for index, value in enumerate(prioritization_order)}
@@ -1741,10 +1752,7 @@ def plot_scope_specific_significance_patterns(
     method_rows["y"] = np.arange(len(method_rows))
     plot_df = plot_df.merge(method_rows, on=["module_algorithm", "prioritization_algorithm"], how="left")
 
-    approval_colors = {"approved_only": "#222222", "all_drugs": "#CC79A7"}
-    target_markers = {"direct_targets_only": "o", "direct_and_indirect_targets": "^"}
     scope_order = [(approval, target) for approval in APPROVAL_SCOPE_ORDER for target in TARGET_SCOPE_ORDER]
-    target_linestyles = {"direct_targets_only": "-", "direct_and_indirect_targets": "--"}
     x_min = 10 if seeds_only else 5
     x_max = 40
 
@@ -1764,17 +1772,33 @@ def plot_scope_specific_significance_patterns(
             zorder=1,
         )
 
+    if lollipop:
+        # Keep each line on its lollipop endpoint, separating overlapping stems within the row.
+        rows = plot_df.groupby("y")
+        offsets = rows.cumcount() - (rows["y"].transform("size") - 1) / 2
+        plot_df["y"] = plot_df["y"] + 0.12 * offsets
+        ax.scatter(
+            plot_df["seeds_pct"], plot_df["y"], color="0.65", s=21,
+            edgecolors="white", linewidths=0.4, zorder=2.5,
+        )
+
     for drug_approval_scope, drug_target_scope in scope_order:
         subset = plot_df[
             (plot_df["drug_approval_scope"] == drug_approval_scope)
             & (plot_df["drug_target_scope"] == drug_target_scope)
         ].sort_values("y")
+        if lollipop:
+            ax.hlines(
+                subset["y"], subset["seeds_pct"], subset["significant_pct"],
+                color=SCOPE_COLORS[drug_approval_scope], linestyle=TARGET_LINESTYLES[drug_target_scope],
+                linewidth=1.0, alpha=0.65, zorder=2,
+            )
         ax.plot(
             subset["significant_pct"],
             subset["y"],
-            color=approval_colors[drug_approval_scope],
-            linestyle=target_linestyles[drug_target_scope],
-            marker=target_markers[drug_target_scope],
+            color=SCOPE_COLORS[drug_approval_scope],
+            linestyle=TARGET_LINESTYLES[drug_target_scope],
+            marker=TARGET_MARKERS[drug_target_scope],
             markersize=5,
             markeredgecolor="white",
             markeredgewidth=0.5,
@@ -1786,9 +1810,9 @@ def plot_scope_specific_significance_patterns(
         ax.plot(
             best_results["significant_pct"],
             best_results["y"],
-            color=approval_colors[drug_approval_scope],
+            color=SCOPE_COLORS[drug_approval_scope],
             linestyle="",
-            marker=target_markers[drug_target_scope],
+            marker=TARGET_MARKERS[drug_target_scope],
             markersize=9,
             markeredgecolor="white",
             markeredgewidth=0.5,
@@ -1803,19 +1827,20 @@ def plot_scope_specific_significance_patterns(
         }
     else:
         row_groups = method_rows.groupby("module_algorithm", sort=False)
-        group_labels = module_labels
+        group_labels = MODULE_LABELS
     for group_key, group_rows in row_groups:
-        ax.text(
-            -0.085,
-            group_rows["y"].mean(),
-            group_labels[group_key],
-            transform=ax.get_yaxis_transform(),
-            ha="right",
-            va="center",
-            fontsize=9,
-            fontweight="bold",
-            clip_on=False,
-        )
+        if show_group_labels:
+            ax.text(
+                -0.085,
+                group_rows["y"].mean(),
+                group_labels[group_key],
+                transform=ax.get_yaxis_transform(),
+                ha="right",
+                va="center",
+                fontsize=9,
+                fontweight="bold",
+                clip_on=False,
+            )
         if group_rows["y"].max() < method_rows["y"].max():
             ax.hlines(
                 group_rows["y"].max() + 0.5,
@@ -1828,7 +1853,7 @@ def plot_scope_specific_significance_patterns(
 
     ax.set_yticks(method_rows["y"])
     if prioritization_first:
-        ax.set_yticklabels([module_labels[value] for value in method_rows["module_algorithm"]], fontsize=9)
+        ax.set_yticklabels([MODULE_LABELS[value] for value in method_rows["module_algorithm"]], fontsize=9)
     else:
         ax.set_yticklabels([PRIORITIZATION_LABELS[value] for value in method_rows["prioritization_algorithm"]], fontsize=9)
     ax.invert_yaxis()
@@ -1837,7 +1862,6 @@ def plot_scope_specific_significance_patterns(
     ax.set_xlim(x_min, x_max)
     ax.set_xticks(np.arange(x_min, x_max + 1, 5))
     ax.set_xlabel("% significant diseases")
-    ax.set_title("Scope-specific significance patterns across methods")
     ax.grid(axis="x", color="0.90", linewidth=0.8)
     ax.tick_params(axis="y", length=0, pad=1.5)
     ax.spines[["top", "right"]].set_visible(False)
@@ -1846,9 +1870,9 @@ def plot_scope_specific_significance_patterns(
         Line2D(
             [0],
             [0],
-            color=approval_colors[drug_approval_scope],
-            marker=target_markers[drug_target_scope],
-            linestyle=target_linestyles[drug_target_scope],
+            color=SCOPE_COLORS[drug_approval_scope],
+            marker=TARGET_MARKERS[drug_target_scope],
+            linestyle=TARGET_LINESTYLES[drug_target_scope],
             markersize=5,
             linewidth=1.0,
         label=(
@@ -1858,61 +1882,76 @@ def plot_scope_specific_significance_patterns(
         )
         for drug_approval_scope, drug_target_scope in scope_order
     ]
-    fig.legend(handles=legend_handles, loc="outside lower center", ncols=2, frameon=False)
+    if lollipop:
+        legend_handles.append(Line2D([], [], color="0.65", marker="o", linestyle="", markersize=5, label="Seeds"))
+    fig.legend(handles=legend_handles, loc="outside lower center", ncols=3 if lollipop else 2, frameon=False)
     fig.savefig(output_pdf, bbox_inches="tight")
     plt.close(fig)
     LOGGER.info("Saved scope-specific significance plot to %s", output_pdf)
 
 
-def plot_significance_rate_by_scope(
-    significance_pct: pd.DataFrame,
-    evaluable_results_df: pd.DataFrame,
-    output_pdf: Path,
-) -> None:
-    """Plot one significance percentage per compatible method and scope."""
-    plot_df = scope_specific_significance_values(significance_pct)
-    scope_order = [(approval, target) for approval in APPROVAL_SCOPE_ORDER for target in TARGET_SCOPE_ORDER]
-    scope_labels = [
-        f"{APPROVAL_SCOPE_LABELS[approval]}\n"
-        f"{'Direct' if target == 'direct_targets_only' else 'Indirect'}\n"
-        f"n={evaluable_results_df.loc[(evaluable_results_df['drug_approval_scope'] == approval) & (evaluable_results_df['drug_target_scope'] == target), 'disease_id'].nunique()} diseases"
-        for approval, target in scope_order
-    ]
-    values = [
-        plot_df.loc[
-            (plot_df["drug_approval_scope"] == approval)
-            & (plot_df["drug_target_scope"] == target),
-            "significant_pct",
-        ].to_numpy()
-        for approval, target in scope_order
-    ]
-    fig, ax = plt.subplots(figsize=(9.5, 5.2))
-    ax.boxplot(values, tick_labels=scope_labels, showfliers=False, widths=0.55)
-    jitter = np.random.default_rng(42)
-    for index, (approval, target) in enumerate(scope_order, start=1):
-        scope_values = plot_df.loc[
-            (plot_df["drug_approval_scope"] == approval)
-            & (plot_df["drug_target_scope"] == target),
-            "significant_pct",
-        ]
-        ax.scatter(
-            index + jitter.uniform(-0.4, 0.4, len(scope_values)),
-            scope_values,
-            color="#333333",
-            marker="o",
-            edgecolor="white",
-            linewidth=0.5,
-            s=32,
-            alpha=0.68,
-            zorder=3,
-        )
-    ax.set_ylabel("Diseases with significant DCG enrichment (%)")
+def scope_significance_counts(results: pd.DataFrame) -> pd.DataFrame:
+    """Count significant diseases per method for one approval scope, keeping structural gaps."""
+    flags = results.pivot(index="disease_id", columns=[*METHOD_COLUMNS, "drug_target_scope"], values="significant")
+    if flags.isna().any().any():
+        raise ValueError("Target scope comparisons require the same diseases for each method")
+    counts = flags.sum().unstack("drug_target_scope")
+    for target, algorithms in TARGET_SCOPE_PRIORITIZATION_ORDER.items():
+        expected = pd.MultiIndex.from_product([MODULE_ORDER, algorithms])
+        if target not in counts or set(counts[target].dropna().index) != set(expected):
+            raise ValueError(f"Unexpected method combinations for {target}")
+    return counts
+
+
+def draw_significance_rate_by_scope(ax, results: pd.DataFrame) -> None:
+    """Show every compatible method, testing only the methods available in both scopes."""
+    jitter = np.random.default_rng(STRIP_JITTER_RANDOM_SEED)
+    for i, approval in enumerate(APPROVAL_SCOPE_ORDER):
+        group = results.loc[results["drug_approval_scope"] == approval]
+        n = group["disease_id"].nunique()
+        counts = scope_significance_counts(group)
+        paired = counts.dropna()
+        # The denominator is shared. Integer differences preserve exact ties for Wilcoxon.
+        changes = paired["direct_and_indirect_targets"] - paired["direct_targets_only"]
+        p = wilcoxon(changes, alternative="two-sided").pvalue
+        print(f"{approval}: {len(paired)} pairs, median change {100 * changes.median() / n:+.2f} pp, p={p:.6g}")
+
+        left = 1 + 2.4 * i
+        color = SCOPE_COLORS[approval]
+        rates = 100 * counts / n
+        for j, target in enumerate(TARGET_SCOPE_ORDER):
+            x = left + j
+            values = rates[target].dropna().to_numpy()
+            ax.boxplot(
+                values, positions=[x], widths=0.56, showfliers=False, manage_ticks=False,
+                boxprops={"color": color, "linestyle": TARGET_LINESTYLES[target], "linewidth": 1.2},
+                medianprops={"color": color, "linewidth": 1.6},
+                whiskerprops={"color": color}, capprops={"color": color},
+            )
+            ax.scatter(
+                x + jitter.permutation(np.linspace(-0.23, 0.23, len(values))), values,
+                color=color, marker=TARGET_MARKERS[target], edgecolor="white", linewidth=0.5,
+                s=24 if j == 0 else 32, zorder=3,
+            )
+        y = rates.max().max() + 2
+        ax.plot([left, left, left + 1, left + 1], [y - 1, y, y, y - 1], color="#333333", lw=0.8)
+        ax.text(left + 0.5, y + 0.4, f"$p$ = {p:.3f}", ha="center", va="bottom")
+        ax.text(left + 0.5, -0.16, f"{APPROVAL_SCOPE_LABELS[approval]} ({n:,} diseases)",
+                transform=ax.get_xaxis_transform(), ha="center", va="top", fontweight="semibold")
+
+    ax.set_xticks([1, 2, 3.4, 4.4], ["Direct", "Direct + indirect"] * 2)
+    ax.set_xlim(0.45, 4.95)
+    ax.set_ylabel("Diseases with significant\nDCG enrichment (%)")
     ax.set_ylim(0, 46)
-    ax.set_yticks(np.arange(0, 41, 5))
-    ax.set_title("Percentage of diseases with significant DCG enrichment by scope")
-    ax.grid(axis="y", color="0.90", linewidth=0.8)
+    ax.set_yticks(np.arange(0, 41, 10))
+    ax.set_axisbelow(True)
+    ax.grid(axis="y", alpha=0.25)
     ax.spines[["top", "right"]].set_visible(False)
-    fig.subplots_adjust(top=0.90, bottom=0.22, left=0.10, right=0.98)
+
+
+def plot_significance_rate_by_scope(evaluable_results_df: pd.DataFrame, output_pdf: Path) -> None:
+    fig, ax = plt.subplots(figsize=(7.2, 3.2), layout="constrained")
+    draw_significance_rate_by_scope(ax, evaluable_results_df)
     fig.savefig(output_pdf, bbox_inches="tight")
     plt.close(fig)
 
@@ -3018,6 +3057,7 @@ def main() -> None:
         len(results_df),
     )
     evaluable_mask &= ~inapplicable_mask
+    evaluable_mask &= results_df["module_algorithm"] != "robust_bias_aware"
 
     retained_synthetic_reason_counts = (
         results_df.loc[evaluable_mask, "synthetic_failure_reason"].dropna().value_counts()
@@ -3054,8 +3094,14 @@ def main() -> None:
     )
     plot_scope_specific_significance_patterns(
         all_diseases_significance_pct,
+        args.plots_dir / "significance_heatmaps" / "scope_specific_significance_patterns_lollipop.pdf",
+        lollipop=True,
+    )
+    plot_scope_specific_significance_patterns(
+        all_diseases_significance_pct,
         args.plots_dir / "significance_heatmaps" / "scope_specific_significance_patterns_seeds_only.pdf",
         seeds_only=True,
+        show_group_labels=False,
     )
     plot_scope_specific_significance_patterns(
         all_diseases_significance_pct,
@@ -3063,7 +3109,6 @@ def main() -> None:
         prioritization_first=True,
     )
     plot_significance_rate_by_scope(
-        all_diseases_significance_pct,
         evaluable_results_df,
         args.plots_dir / "significance_heatmaps" / "significance_rate_by_scope_boxplot.pdf",
     )

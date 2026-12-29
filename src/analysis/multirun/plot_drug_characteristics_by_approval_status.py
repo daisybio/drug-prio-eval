@@ -58,15 +58,20 @@ def load_background(path: Path) -> pl.DataFrame:
 
 def ranking_batches(path: Path, columns: list[str]):
     """Read bounded gzip chunks because a compressed CSV can expand substantially."""
-    schema = {column: pl.Float64 if column == "rank_position" else pl.String for column in columns}
     with gzip.open(path, "rb") as handle:
         header = handle.readline()
+        if b"module_algorithm" in header.strip().split(b"\t"):
+            columns = [*columns, "module_algorithm"]
+        schema = {column: pl.Float64 if column == "rank_position" else pl.String for column in columns}
         while chunk := handle.read(32 * 1024 * 1024):
             chunk += handle.readline()  # Finish the last TSV record.
-            yield pl.read_csv(
+            batch = pl.read_csv(
                 io.BytesIO(header + chunk), separator="\t", columns=columns,
                 schema_overrides=schema, low_memory=True,
             )
+            if "module_algorithm" in columns:
+                batch = batch.filter(pl.col("module_algorithm") != "robust_bias_aware")
+            yield batch
 
 
 def add_counts(total: pl.DataFrame | None, batch: pl.DataFrame, keys: list[str]) -> pl.DataFrame:
@@ -111,6 +116,7 @@ def direct_candidate_counts(path: Path, background: pl.DataFrame) -> pl.DataFram
 
 def load_manifest(path: Path) -> pd.DataFrame:
     manifest = load_applicable_ranking_manifest(path)
+    manifest = manifest.loc[manifest["module_algorithm"] != "robust_bias_aware"]
     counts = pd.read_csv(
         path, sep="\t", usecols=["run_id", "sample_raw", "candidate_count"],
         dtype={"run_id": str, "sample_raw": str},
@@ -168,9 +174,7 @@ def rank_box_stats(frequencies: pl.DataFrame) -> dict:
     return {"q1": q1, "med": median, "q3": q3, "whislo": within.min(), "whishi": within.max(), "fliers": []}
 
 
-def plot_figure(frequencies: pl.DataFrame, coverage: pd.DataFrame, background: pl.DataFrame, output: Path) -> None:
-    plt.rcParams.update({"font.size": 9, "pdf.fonttype": 42, "axes.spines.top": False, "axes.spines.right": False})
-    fig, axes = plt.subplots(1, 3, figsize=(8.1, 2.9), layout="constrained")
+def draw_approval_panels(axes, frequencies: pl.DataFrame, coverage: pd.DataFrame, background: pl.DataFrame) -> None:
     stats = [rank_box_stats(frequencies.filter(pl.col("approved") == group)) for group in (True, False)]
     median_style = {"color": "#222222", "linewidth": 1.4}
     boxes = axes[0].bxp(stats, widths=0.5, showfliers=False, patch_artist=True, medianprops=median_style)
@@ -178,7 +182,7 @@ def plot_figure(frequencies: pl.DataFrame, coverage: pd.DataFrame, background: p
         box.set_facecolor(color)
         box.set_alpha(0.75)
     axes[0].set_xticks([1, 2], GROUP_LABELS)
-    axes[0].set_ylabel("Rank (1 = highest priority)")
+    axes[0].set_ylabel("Rank (direct + indirect)")
     max_rank = frequencies["rank_position"].max()
     axes[0].set_ylim(max_rank * 1.03, -max_rank * 0.02)
     if max_rank >= 2_000:
@@ -194,19 +198,37 @@ def plot_figure(frequencies: pl.DataFrame, coverage: pd.DataFrame, background: p
             box.set_facecolor(color)
             box.set_alpha(0.75)
         ax.set_xticks([1, 2], GROUP_LABELS)
-    axes[1].set_ylabel("Eligible drugs included (%)")
-    axes[1].set_ylim(0, 100)
-    axes[2].set_ylabel("Retained STRING targets per drug")
+    axes[1].set_ylabel("Direct coverage (%)")
+    axes[1].set_ylim(bottom=0)
+    axes[2].set_ylabel("STRING targets per drug")
     axes[2].set_yscale("log")
     axes[2].yaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
-    for ax, title in zip(axes, ("A  Direct + indirect ranks", "B  Direct-target coverage", "C  STRING targets")):
-        ax.set_title(title, loc="left", fontsize=10, fontweight="semibold")
+    for ax in axes:
         ax.grid(axis="y", alpha=0.25)
         ax.set_axisbelow(True)
         ax.tick_params(axis="x", labelsize=8)
+
+
+def plot_figure(frequencies: pl.DataFrame, coverage: pd.DataFrame, background: pl.DataFrame, output: Path) -> None:
+    plt.rcParams.update({"font.size": 9, "pdf.fonttype": 42, "axes.spines.top": False, "axes.spines.right": False})
+    fig, axes = plt.subplots(1, 3, figsize=(8.1, 2.9), layout="constrained")
+    draw_approval_panels(axes, frequencies, coverage, background)
+    for ax, label in zip(axes, "ABC"):
+        ax.set_title(label, loc="left", fontsize=10, fontweight="bold")
     output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output, bbox_inches="tight")
     plt.close(fig)
+
+
+def load_approval_data(partition_dir: Path, master_table: Path, drug_background: Path):
+    background = load_background(drug_background)
+    manifest = load_manifest(master_table)
+    print("Reading indirect/all ranks...", flush=True)
+    frequencies = rank_frequencies(partition_dir / PARTITION_FILES[("indirect", "all_drugs")], background)
+    print("Reading direct/all candidates...", flush=True)
+    counts = direct_candidate_counts(partition_dir / PARTITION_FILES[("direct", "all_drugs")], background)
+    coverage = coverage_by_configuration(manifest, counts, background)
+    return frequencies, coverage, background
 
 
 def main() -> None:
@@ -217,13 +239,9 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=OUTPUT)
     parser.add_argument("--summary-dir", type=Path, help="Optionally write the plotted summaries as TSV files.")
     args = parser.parse_args()
-    background = load_background(args.drug_background)
-    manifest = load_manifest(args.master_evaluation_table)
-    print("Reading indirect/all ranks...", flush=True)
-    frequencies = rank_frequencies(args.partition_dir / PARTITION_FILES[("indirect", "all_drugs")], background)
-    print("Reading direct/all candidates...", flush=True)
-    counts = direct_candidate_counts(args.partition_dir / PARTITION_FILES[("direct", "all_drugs")], background)
-    coverage = coverage_by_configuration(manifest, counts, background)
+    frequencies, coverage, background = load_approval_data(
+        args.partition_dir, args.master_evaluation_table, args.drug_background
+    )
     if args.summary_dir:
         args.summary_dir.mkdir(parents=True, exist_ok=True)
         frequencies.write_csv(args.summary_dir / "rank_frequencies.tsv", separator="\t")
